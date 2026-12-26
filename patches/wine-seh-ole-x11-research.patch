@@ -1,0 +1,478 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 33bca62a..a89bcf24 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -147,6 +147,10 @@ typedef struct _wine_modref
+     struct file_id        id;
+     ULONG                 CheckSum;
+     BOOL                  system;
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    void                 *exception_dir;
++    ULONG                 exception_dir_size;
++#endif
+ } WINE_MODREF;
+ 
+ static UINT tls_module_count = 32;     /* number of modules with TLS directory */
+@@ -1674,6 +1678,14 @@ static WINE_MODREF *alloc_module( HMODULE hModule, const UNICODE_STRING *nt_name
+             wm->ldr.EntryPoint = (char *)hModule + nt->OptionalHeader.AddressOfEntryPoint;
+     }
+ 
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    /* Cache the exception directory while creating the loader record, as on
++     * Windows. Later edits to the image headers must not change unwind lookup. */
++    wm->exception_dir = RtlImageDirectoryEntryToData( hModule, TRUE,
++                                                    IMAGE_DIRECTORY_ENTRY_EXCEPTION,
++                                                    &wm->exception_dir_size );
++#endif
++
+     InsertTailList(&NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList,
+                    &wm->ldr.InLoadOrderLinks);
+     InsertTailList(&NtCurrentTeb()->Peb->LdrData->InMemoryOrderModuleList,
+@@ -2025,6 +2037,24 @@ NTSTATUS WINAPI LdrFindEntryForAddress( const void *addr, PLDR_DATA_TABLE_ENTRY
+     return STATUS_SUCCESS;
+ }
+ 
++#if defined(__x86_64__) && !defined(__arm64ec__)
++/* Same module lifetime and loader locking requirements as LdrFindEntryForAddress. */
++void *get_module_exception_directory( const void *addr, ULONG_PTR *base, ULONG *size )
++{
++    RTL_BALANCED_NODE *node;
++    LDR_DATA_TABLE_ENTRY *entry;
++    WINE_MODREF *wm;
++
++    if (!(node = rtl_rb_tree_get( &base_address_index_tree, addr, module_address_search_compare )))
++        return NULL;
++    entry = CONTAINING_RECORD( node, LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode );
++    wm = CONTAINING_RECORD( entry, WINE_MODREF, ldr );
++    *base = (ULONG_PTR)wm->ldr.DllBase;
++    if (wm->exception_dir) *size = wm->exception_dir_size;
++    return wm->exception_dir;
++}
++#endif
++
+ /******************************************************************
+  *              LdrEnumerateLoadedModules (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 5702b188..da97a6be 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -66,6 +66,9 @@ extern EXCEPTION_DISPOSITION WINAPI user_callback_handler( EXCEPTION_RECORD *rec
+                                                            CONTEXT *context, void *dispatch );
+ extern void DECLSPEC_NORETURN raise_status( NTSTATUS status, EXCEPTION_RECORD *rec );
+ extern LONG WINAPI call_unhandled_exception_filter( PEXCEPTION_POINTERS eptr );
++#if defined(__x86_64__) && !defined(__arm64ec__)
++extern void *get_module_exception_directory( const void *addr, ULONG_PTR *base, ULONG *size );
++#endif
+ extern void register_module_exception_directory( void *module );
+ extern void unregister_module_exception_directory( void *module );
+ extern void WINAPI process_breakpoint(void);
+diff --git a/dlls/ntdll/tests/unwind.c b/dlls/ntdll/tests/unwind.c
+index baf2e9ca..0e9228cb 100644
+--- a/dlls/ntdll/tests/unwind.c
++++ b/dlls/ntdll/tests/unwind.c
+@@ -4037,7 +4037,7 @@ static void test_exception_directory(void)
+ {
+     ULONG len, exc_dir_size, old, saved_size, saved_address;
+     HMODULE mod = GetModuleHandleW( NULL );
+-    PRUNTIME_FUNCTION func;
++    PRUNTIME_FUNCTION func, entry;
+     IMAGE_NT_HEADERS *nt;
+     ULONG_PTR base;
+     void *exc_dir;
+@@ -4051,6 +4051,9 @@ static void test_exception_directory(void)
+     ok( len == exc_dir_size, "got %lu, expected %lu.\n", len, exc_dir_size );
+     ok( base == (ULONG_PTR)mod, "got %#Ix, expected %p.\n", base, mod );
+ 
++    entry = pRtlLookupFunctionEntry( (ULONG_PTR)test_exception_directory, &base, NULL );
++    ok( !!entry, "got NULL function entry.\n" );
++
+     nt = RtlImageNtHeader( mod );
+     ok( !!nt, "got NULL.\n" );
+     ret = VirtualProtect( &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress,
+@@ -4067,9 +4070,22 @@ static void test_exception_directory(void)
+     base = 0xdeadbeef;
+     len = 0xdeadbeef;
+     func = pRtlLookupFunctionTable( (ULONG_PTR)test_exception_directory, &base, &len );
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    ok( func == exc_dir, "got %p, expected %p.\n", func, exc_dir );
++#else
+     todo_wine ok( func == exc_dir, "got %p, expected %p.\n", func, exc_dir );
++#endif
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    ok( len == exc_dir_size, "got %lu, expected %lu.\n", len, exc_dir_size );
++#else
+     todo_wine ok( len == exc_dir_size, "got %lu, expected %lu.\n", len, exc_dir_size );
++#endif
+     ok( base == (ULONG_PTR)mod, "got %#Ix, expected %p.\n", base, mod );
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    func = pRtlLookupFunctionEntry( (ULONG_PTR)test_exception_directory, &base, NULL );
++    ok( func == entry, "got %p, expected cached entry %p.\n", func, entry );
++    ok( base == (ULONG_PTR)mod, "got %#Ix, expected %p.\n", base, mod );
++#endif
+     ret = VirtualProtect( &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress,
+                           sizeof(DWORD) * 2, PAGE_READWRITE, &old);
+     ok( ret, "got error %lu.\n", GetLastError() );
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index bfffb1ab..23f95e52 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -346,6 +346,9 @@ BOOLEAN CDECL RtlDeleteFunctionTable( RUNTIME_FUNCTION *table )
+  */
+ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base, ULONG *len )
+ {
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    return get_module_exception_directory( (const void *)pc, base, len );
++#else
+     LDR_DATA_TABLE_ENTRY *module;
+ 
+     if (LdrFindEntryForAddress( (void *)pc, &module )) return NULL;
+@@ -360,6 +363,7 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base,
+     }
+ #endif
+     return RtlImageDirectoryEntryToData( module->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_EXCEPTION, len );
++#endif
+ }
+ 
+ 
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+index b37b5b0e..9abcbe9c 100644
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -276,7 +276,7 @@ static inline HANDLE get_droptarget_handle(HWND hwnd)
+  */
+ static inline BOOL is_droptarget(HWND hwnd)
+ {
+-    return get_droptarget_handle(hwnd) != 0;
++    return GetPropW(hwnd, prop_oledroptarget) != 0;
+ }
+ 
+ /*************************************************************
+@@ -374,6 +374,7 @@ static HRESULT create_stream_from_map(HANDLE map, IStream **stream)
+ typedef struct {
+     IDropTarget IDropTarget_iface;
+     HWND hwnd;
++    IDropTarget *target;
+     LONG refs;
+ } DropTargetWrapper;
+ 
+@@ -408,7 +409,14 @@ static ULONG WINAPI DropTargetWrapper_Release(IDropTarget* iface)
+ {
+     DropTargetWrapper* This = impl_from_IDropTarget(iface);
+     ULONG refs = InterlockedDecrement(&This->refs);
+-    if (!refs) HeapFree(GetProcessHeap(), 0, This);
++
++    if (!refs)
++    {
++        TRACE("hwnd %p, iface %p destroying.\n", This->hwnd, iface);
++        if (IsWindow(This->hwnd))
++            IDropTarget_Release(This->target);
++        HeapFree(GetProcessHeap(), 0, This);
++    }
+     return refs;
+ }
+ 
+@@ -416,8 +424,7 @@ static inline HRESULT get_target_from_wrapper( IDropTarget *wrapper, IDropTarget
+ {
+     DropTargetWrapper* This = impl_from_IDropTarget( wrapper );
+     *target = GetPropW( This->hwnd, prop_oledroptarget );
+-    if (!*target) return DRAGDROP_E_NOTREGISTERED;
+-    IDropTarget_AddRef( *target );
++    if (*target != This->target) return DRAGDROP_E_NOTREGISTERED;
+     return S_OK;
+ }
+ 
+@@ -431,10 +438,8 @@ static HRESULT WINAPI DropTargetWrapper_DragEnter(IDropTarget* iface,
+     HRESULT r = get_target_from_wrapper( iface, &target );
+ 
+     if (SUCCEEDED( r ))
+-    {
+         r = IDropTarget_DragEnter( target, pDataObj, grfKeyState, pt, pdwEffect );
+-        IDropTarget_Release( target );
+-    }
++
+     return r;
+ }
+ 
+@@ -447,10 +452,7 @@ static HRESULT WINAPI DropTargetWrapper_DragOver(IDropTarget* iface,
+     HRESULT r = get_target_from_wrapper( iface, &target );
+ 
+     if (SUCCEEDED( r ))
+-    {
+         r = IDropTarget_DragOver( target, grfKeyState, pt, pdwEffect );
+-        IDropTarget_Release( target );
+-    }
+     return r;
+ }
+ 
+@@ -460,10 +462,7 @@ static HRESULT WINAPI DropTargetWrapper_DragLeave(IDropTarget* iface)
+     HRESULT r = get_target_from_wrapper( iface, &target );
+ 
+     if (SUCCEEDED( r ))
+-    {
+         r = IDropTarget_DragLeave( target );
+-        IDropTarget_Release( target );
+-    }
+     return r;
+ }
+ 
+@@ -477,10 +476,7 @@ static HRESULT WINAPI DropTargetWrapper_Drop(IDropTarget* iface,
+     HRESULT r = get_target_from_wrapper( iface, &target );
+ 
+     if (SUCCEEDED( r ))
+-    {
+         r = IDropTarget_Drop( target, pDataObj, grfKeyState, pt, pdwEffect );
+-        IDropTarget_Release( target );
+-    }
+     return r;
+ }
+ 
+@@ -495,14 +491,16 @@ static const IDropTargetVtbl DropTargetWrapperVTbl =
+     DropTargetWrapper_Drop
+ };
+ 
+-static IDropTarget* WrapDropTarget( HWND hwnd )
++static IDropTarget* WrapDropTarget( HWND hwnd, IDropTarget *target )
+ {
+     DropTargetWrapper* This = HeapAlloc(GetProcessHeap(), 0, sizeof(*This));
+ 
+     if (This)
+     {
+         This->IDropTarget_iface.lpVtbl = &DropTargetWrapperVTbl;
++        IDropTarget_AddRef( target );
+         This->hwnd = hwnd;
++        This->target = target;
+         This->refs = 1;
+     }
+     return &This->IDropTarget_iface;
+@@ -582,7 +580,7 @@ HRESULT WINAPI RegisterDragDrop(HWND hwnd, LPDROPTARGET pDropTarget)
+   if(FAILED(hr)) return hr;
+ 
+   /* IDropTarget::QueryInterface() shouldn't be called, some (broken) apps depend on this. */
+-  wrapper = WrapDropTarget( hwnd );
++  wrapper = WrapDropTarget( hwnd, pDropTarget );
+   if(!wrapper)
+   {
+     IStream_Release(stream);
+@@ -596,7 +594,6 @@ HRESULT WINAPI RegisterDragDrop(HWND hwnd, LPDROPTARGET pDropTarget)
+     hr = create_map_from_stream(stream, &map);
+     if(SUCCEEDED(hr))
+     {
+-      IDropTarget_AddRef(pDropTarget);
+       SetPropW(hwnd, prop_oledroptarget, pDropTarget);
+       SetPropW(hwnd, prop_marshalleddroptarget, map);
+     }
+@@ -620,34 +617,39 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+ {
+   HANDLE map;
+   IStream *stream;
+-  IDropTarget *drop_target;
+   HRESULT hr;
++  DWORD tid, pid;
+ 
+   TRACE("(%p)\n", hwnd);
+ 
+-  if (!IsWindow(hwnd))
++  if (!(tid = GetWindowThreadProcessId(hwnd, &pid)))
+   {
+     ERR("invalid hwnd %p\n", hwnd);
+     return DRAGDROP_E_INVALIDHWND;
+   }
+ 
+   /* no registration data */
+-  if (!(map = get_droptarget_handle(hwnd)))
++  if (!is_droptarget(hwnd) || !(map = get_droptarget_handle(hwnd)))
+     return DRAGDROP_E_NOTREGISTERED;
+ 
+-  drop_target = GetPropW(hwnd, prop_oledroptarget);
+-  if(drop_target) IDropTarget_Release(drop_target);
+-
+-  RemovePropW(hwnd, prop_oledroptarget);
+-  RemovePropW(hwnd, prop_marshalleddroptarget);
+-
+-  hr = create_stream_from_map(map, &stream);
+-  if(SUCCEEDED(hr))
++  if (tid == GetCurrentThreadId())
+   {
+-      CoReleaseMarshalData(stream);
+-      IStream_Release(stream);
++      hr = create_stream_from_map(map, &stream);
++      if(SUCCEEDED(hr))
++      {
++          if (FAILED(CoReleaseMarshalData(stream)))
++            hr = RPC_E_WRONG_THREAD;
++          IStream_Release(stream);
++      }
++      CloseHandle(map);
+   }
+-  CloseHandle(map);
++  else
++  {
++      WARN("Wrong thread.\n");
++      hr = RPC_E_WRONG_THREAD;
++  }
++  RemovePropW(hwnd, prop_oledroptarget);
++  RemovePropW(hwnd, prop_marshalleddroptarget);
+ 
+   return hr;
+ }
+diff --git a/dlls/ole32/tests/dragdrop.c b/dlls/ole32/tests/dragdrop.c
+index 1c7dd07e..51671da8 100644
+--- a/dlls/ole32/tests/dragdrop.c
++++ b/dlls/ole32/tests/dragdrop.c
+@@ -611,11 +611,23 @@ static ATOM register_dummy_class(void)
+     return RegisterClassA(&wc);
+ }
+ 
++static DWORD WINAPI revoke_thread(void *param)
++{
++    HWND hwnd = param;
++    HRESULT hr;
++
++    OleInitialize(NULL);
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr);
++    return 0;
++}
++
+ static void test_Register_Revoke(void)
+ {
+     HANDLE prop;
+     HRESULT hr;
+     HWND hwnd;
++    HANDLE thread;
+ 
+     hwnd = CreateWindowA("WineOleTestClass", "Test", 0,
+         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL,
+@@ -626,6 +638,7 @@ static void test_Register_Revoke(void)
+         broken(hr == CO_E_NOTINITIALIZED), /* NT4 */
+         "RegisterDragDrop without OLE initialized should have returned E_OUTOFMEMORY instead of 0x%08lx\n", hr);
+ 
++    CoInitialize(NULL);
+     OleInitialize(NULL);
+ 
+     hr = RegisterDragDrop(hwnd, NULL);
+@@ -650,38 +663,83 @@ static void test_Register_Revoke(void)
+ 
+     ok(droptarget_refs >= 1, "DropTarget refs should be at least one\n");
+     OleUninitialize();
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++    CoUninitialize();
++    ok(!droptarget_refs, "got %d.\n", droptarget_refs);
+ 
+-    /* Win 8 releases the ref in OleUninitialize() */
+-    if (droptarget_refs >= 1)
+-    {
+-        hr = RevokeDragDrop(hwnd);
+-        ok_ole_success(hr, "RevokeDragDrop");
+-        ok(droptarget_refs == 0 ||
+-           broken(droptarget_refs == 1), /* NT4 */
+-           "DropTarget refs should be zero not %d\n", droptarget_refs);
+-    }
++    prop = GetPropA(hwnd, "OleDropTargetInterface");
++    ok(prop == &DropTarget, "expected %p, got %p\n", &DropTarget, prop);
+ 
+     hr = RevokeDragDrop(NULL);
+     ok(hr == DRAGDROP_E_INVALIDHWND, "RevokeDragDrop with NULL hwnd should return DRAGDROP_E_INVALIDHWND instead of 0x%08lx\n", hr);
+ 
+-    DestroyWindow(hwnd);
++    OleInitialize(NULL);
++
++    hr = RegisterDragDrop(hwnd, &DropTarget);
++    ok(hr == DRAGDROP_E_ALREADYREGISTERED, "got %#lx.\n", hr);
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == RPC_E_WRONG_THREAD, "got %#lx.\n", hr);
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == DRAGDROP_E_NOTREGISTERED, "got %#lx.\n", hr);
++
++    RemovePropA(hwnd, "OleDropTargetInterface");
++    hr = RegisterDragDrop(hwnd, &DropTarget);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++
++    SetPropA(hwnd, "OleDropTargetInterface", (void *)0xdeadbeef);
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(!droptarget_refs, "got %d.\n", droptarget_refs);
++
++    hr = RegisterDragDrop(hwnd, &DropTarget);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++    RemovePropA(hwnd, "OleDropTargetInterface");
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == DRAGDROP_E_NOTREGISTERED, "got %#lx.\n", hr);
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++
++    OleUninitialize();
++    ok(!droptarget_refs, "got %d.\n", droptarget_refs);
+ 
+-    /* try to revoke with already destroyed window */
+     OleInitialize(NULL);
++    hr = RegisterDragDrop(hwnd, &DropTarget);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    DestroyWindow(hwnd);
++
++    hr = RevokeDragDrop(hwnd);
++    ok(hr == DRAGDROP_E_INVALIDHWND, "got %#lx.\n", hr);
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++
++    OleUninitialize();
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
++    droptarget_refs = 0;
+ 
+     hwnd = CreateWindowA("WineOleTestClass", "Test", 0,
+         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL,
+         NULL, NULL, NULL);
+ 
++    OleInitialize(NULL);
+     hr = RegisterDragDrop(hwnd, &DropTarget);
+-    ok(hr == S_OK, "got 0x%08lx\n", hr);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
+ 
+-    DestroyWindow(hwnd);
++    prop = GetPropA(hwnd, "OleDropTargetInterface");
++    ok(!!prop, "got %p.\n", prop);
+ 
+-    hr = RevokeDragDrop(hwnd);
+-    ok(hr == DRAGDROP_E_INVALIDHWND, "got 0x%08lx\n", hr);
++    thread = CreateThread(NULL, 0, revoke_thread, hwnd, 0, NULL);
++    ok(!!thread, "got error %lu.\n", GetLastError());
++    WaitForSingleObject(thread, INFINITE);
++    CloseHandle(thread);
++
++    prop = GetPropA(hwnd, "OleDropTargetInterface");
++    ok(!prop, "got %p.\n", prop);
+ 
++    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
+     OleUninitialize();
++    ok(!droptarget_refs, "got %d.\n", droptarget_refs);
++    DestroyWindow(hwnd);
+ }
+ 
+ static void test_DoDragDrop(void)
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index c4ee7a76..13083ace 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -214,7 +214,19 @@ static void set_window_cursor( Window window, HCURSOR handle )
+     else if (XFindContext( gdi_display, (XID)handle, cursor_context, (char **)&cursor ))
+     {
+         /* try to create it */
+-        if (!(cursor = create_cursor( handle ))) return;
++        if (!(cursor = create_cursor( handle )))
++        {
++            /* A non-NULL cursor must not leave an earlier hidden cursor installed.
++             * In particular, the bitmap of another process' cursor may not yet be
++             * available here. Do not cache a substitute under the Windows handle:
++             * retry the real cursor on the next update. */
++            WARN( "Cannot create cursor %p, using the X11 arrow temporarily.\n", handle );
++            if (!(cursor = XCreateFontCursor( gdi_display, XC_left_ptr ))) return;
++            XDefineCursor( gdi_display, window, cursor );
++            XFreeCursor( gdi_display, cursor );
++            XFlush( gdi_display );
++            return;
++        }
+ 
+         XLockDisplay( gdi_display );
+         if (!XFindContext( gdi_display, (XID)handle, cursor_context, (char **)&prev ))

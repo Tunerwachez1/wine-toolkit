@@ -1,0 +1,96 @@
+From fe3abe8644ffb50721127ace857cb06bdcbbe03f Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 28 Nov 2026 00:47:26 +0400
+Subject: [PATCH] ntdll: provide x64 internal function-table lookup for CoreRT
+
+---
+ dlls/ntdll/unwind.c | 56 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index bfffb1ab..63e16fb3 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -28,6 +28,7 @@
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winternl.h"
++#include "wine/asm.h"
+ #include "wine/exception.h"
+ #include "wine/list.h"
+ #include "ntdll_misc.h"
+@@ -341,9 +342,63 @@ BOOLEAN CDECL RtlDeleteFunctionTable( RUNTIME_FUNCTION *table )
+ }
+ 
+ 
++#if defined(__x86_64__) && !defined(__arm64ec__)
++/* Layout consumed by x64 runtimes which interpose on the internal lookup. */
++struct function_table_data
++{
++    PRUNTIME_FUNCTION table;
++    ULONG_PTR image_base;
++    ULONG image_size;
++    ULONG table_size;
++};
++
++static PRUNTIME_FUNCTION __attribute__((used)) lookup_image_function_table( ULONG_PTR pc,
++                                                                            struct function_table_data *data )
++{
++    LDR_DATA_TABLE_ENTRY *module;
++
++    if (LdrFindEntryForAddress( (void *)pc, &module )) return NULL;
++    data->image_base = (ULONG_PTR)module->DllBase;
++    data->image_size = module->SizeOfImage;
++    data->table = RtlImageDirectoryEntryToData( module->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
++                                               &data->table_size );
++    return data->table;
++}
++
+ /**********************************************************************
+  *              RtlLookupFunctionTable   (NTDLL.@)
++ *
++ * Keep one direct call to the internal lookup, with no padding before
++ * it. Some x64 runtimes locate the inner function by decoding this entry.
+  */
++__ASM_GLOBAL_FUNC( RtlLookupFunctionTable,
++                   "subq $0x48,%rsp\n\t"
++                   __ASM_SEH(".seh_stackalloc 0x48\n\t")
++                   __ASM_SEH(".seh_endprologue\n\t")
++                   __ASM_CFI(".cfi_adjust_cfa_offset 0x48\n\t")
++                   "movq %rdx,0x38(%rsp)\n\t" /* base */
++                   "movq %r8,0x40(%rsp)\n\t"  /* len */
++                   "xorq %rax,%rax\n\t"
++                   "movq %rax,0x20(%rsp)\n\t" /* struct function_table_data */
++                   "movq %rax,0x28(%rsp)\n\t"
++                   "movq %rax,0x30(%rsp)\n\t"
++                   "leaq 0x20(%rsp),%rdx\n\t"
++                   "call " __ASM_NAME("lookup_image_function_table") "\n\t"
++                   "movq 0x28(%rsp),%rcx\n\t"
++                   "testq %rcx,%rcx\n\t"
++                   "jz 1f\n\t"
++                   "movq 0x38(%rsp),%rdx\n\t"
++                   "movq %rcx,(%rdx)\n"
++                   "1:\ttestq %rax,%rax\n\t"
++                   "jz 2f\n\t"
++                   "movl 0x34(%rsp),%ecx\n\t"
++                   "movq 0x40(%rsp),%rdx\n\t"
++                   "movl %ecx,(%rdx)\n"
++                   "2:\taddq $0x48,%rsp\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -0x48\n\t")
++                   "ret\n\t"
++                   "int3" )
++#else
+ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base, ULONG *len )
+ {
+     LDR_DATA_TABLE_ENTRY *module;
+@@ -361,6 +416,7 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base,
+ #endif
+     return RtlImageDirectoryEntryToData( module->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_EXCEPTION, len );
+ }
++#endif
+ 
+ 
+ /***********************************************************************
+-- 
+2.98.0
+

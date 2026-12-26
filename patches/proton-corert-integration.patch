@@ -1,0 +1,19 @@
+From 577d9ffc85243d1316f1f1c1cabc4f7789d34d87 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 28 Nov 2026 00:47:26 +0400
+Subject: [PATCH] Use Wine with the CoreRT compatibility fix
+
+---
+ wine | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/wine b/wine
+index cd14106..fe3abe8 160000
+--- a/wine
++++ b/wine
+@@ -1 +1 @@
+-Subproject commit cd14106e4fc0f96006005b07985e49cc1517e9c0
++Subproject commit fe3abe8644ffb50721127ace857cb06bdcbbe03f
+-- 
+2.98.0
+
