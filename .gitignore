@@ -1,0 +1,10 @@
+target/
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.pfx
+*.p12
+credentials.toml
+*.backup*

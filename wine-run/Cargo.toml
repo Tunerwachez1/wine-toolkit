@@ -1,0 +1,13 @@
+[package]
+name = "wine-run"
+version = "1.2.0"
+edition = "2024"
+
+[dependencies]
+wine-runtime-core = { path = "../wine-runtime-core" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

@@ -1,0 +1,18 @@
+[package]
+name = "wine-shortcuts"
+version = "2.1.1"
+edition = "2024"
+rust-version = "1.89"
+
+[workspace]
+
+[dependencies]
+lnk = "0.6.4"
+icoextract_rs = "0.1.2"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
